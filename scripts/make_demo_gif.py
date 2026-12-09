@@ -19,7 +19,6 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
@@ -130,6 +129,7 @@ class Terminal:
         self.w = int(self.cw * cols + self.pad * 2)
         self.h = self.bar + self.lh * rows + self.pad * 2
         # each font has its own "missing glyph" box; compare against the right one
+        self._font_cache: dict[tuple[str, bool], ImageFont.FreeTypeFont] = {}
         self._notdef = {id(f): self._mask(f, "\uffff") for f in (self.reg, self.bold)}
 
     @staticmethod
@@ -137,12 +137,13 @@ class Terminal:
         m = font.getmask(ch)
         return bytes(m) if m.size[0] else b""
 
-    @lru_cache(maxsize=None)
     def font_for(self, ch: str, bold: bool) -> ImageFont.FreeTypeFont:
-        f = self.bold if bold else self.reg
-        if ord(ch) < 0x2000 or self._mask(f, ch) != self._notdef[id(f)]:
-            return f
-        return self.sym
+        key = (ch, bold)
+        if key not in self._font_cache:
+            f = self.bold if bold else self.reg
+            ok = ord(ch) < 0x2000 or self._mask(f, ch) != self._notdef[id(f)]
+            self._font_cache[key] = f if ok else self.sym
+        return self._font_cache[key]
 
     def frame(self, lines: list[list[Seg]], cursor: bool) -> Image.Image:
         img = Image.new("RGB", (self.w, self.h), SURFACE)

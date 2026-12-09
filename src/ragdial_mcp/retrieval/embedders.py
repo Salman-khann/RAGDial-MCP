@@ -12,9 +12,12 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import math
+import os
 import re
-from collections import Counter
+import threading
+from collections import Counter, OrderedDict
 from functools import lru_cache
 from typing import Protocol
 
@@ -49,11 +52,42 @@ def _bucket(feature: str, dim: int) -> tuple[int, float]:
     return value % dim, (1.0 if (value >> 63) & 1 else -1.0)
 
 
+class _LRU(OrderedDict):
+    """Embedding cache with a size cap, so a long-running server doesn't grow without bound.
+
+    ``RAGDIAL_EMBED_CACHE`` sets the number of vectors kept per embedder (default 10,000).
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._lock = threading.Lock()  # embedders are shared by the server's worker threads
+        try:
+            self.cap = max(0, int(os.environ.get("RAGDIAL_EMBED_CACHE", 10_000)))
+        except ValueError:
+            self.cap = 10_000
+
+    def get(self, key, default=None):
+        with self._lock:
+            if key in self:
+                self.move_to_end(key)
+                return self[key]
+            return default
+
+    def put(self, key, value) -> None:
+        if self.cap == 0:
+            return
+        with self._lock:
+            self[key] = value
+            self.move_to_end(key)
+            while len(self) > self.cap:
+                self.popitem(last=False)
+
+
 class HashEmbedder:
     def __init__(self, dim: int = 2048) -> None:
         self.dim = dim
         self.name = f"hash-{dim}"
-        self._cache: dict[str, np.ndarray] = {}
+        self._cache = _LRU()
 
     def _embed(self, text: str) -> np.ndarray:
         cached = self._cache.get(text)
@@ -61,7 +95,7 @@ class HashEmbedder:
             return cached
         toks = words(text)
         feats = Counter(toks)
-        feats.update(f"{a} {b}" for a, b in zip(toks, toks[1:]))
+        feats.update(f"{a} {b}" for a, b in itertools.pairwise(toks))
         vec = np.zeros(self.dim, dtype=np.float32)
         for feat, tf in feats.items():
             idx, sign = _bucket(feat, self.dim)
@@ -69,7 +103,8 @@ class HashEmbedder:
         norm = float(np.linalg.norm(vec))
         if norm:
             vec /= norm
-        self._cache[text] = vec
+        vec.flags.writeable = False  # cached and shared: callers must not be able to mutate it
+        self._cache.put(text, vec)
         return vec
 
     def embed_documents(self, texts: list[str]) -> np.ndarray:
@@ -89,17 +124,21 @@ class SentenceTransformerEmbedder:  # pragma: no cover - needs the ml extra + mo
         self.name = self.model_name
         self._model = SentenceTransformer(self.model_name)
         self._query_prefix = BGE_QUERY_INSTRUCTION if "bge" in self.model_name.lower() else ""
-        self._cache: dict[str, np.ndarray] = {}
+        self._cache = _LRU()
 
     def embed_documents(self, texts: list[str]) -> np.ndarray:
-        missing = [t for t in dict.fromkeys(texts) if t not in self._cache]
-        if missing:
-            vecs = self._model.encode(missing, batch_size=32, normalize_embeddings=True,
-                                      show_progress_bar=False, convert_to_numpy=True)
-            self._cache.update(zip(missing, vecs.astype(np.float32)))
         if not texts:
             return np.zeros((0, self._model.get_sentence_embedding_dimension()), dtype=np.float32)
-        return np.vstack([self._cache[t] for t in texts])
+        found = {t: v for t in dict.fromkeys(texts) if (v := self._cache.get(t)) is not None}
+        missing = [t for t in dict.fromkeys(texts) if t not in found]
+        if missing:
+            vecs = self._model.encode(missing, batch_size=32, normalize_embeddings=True,
+                                      show_progress_bar=False, convert_to_numpy=True).astype(np.float32)
+            for t, v in zip(missing, vecs, strict=True):
+                v.flags.writeable = False
+                found[t] = v
+                self._cache.put(t, v)
+        return np.vstack([found[t] for t in texts])  # from the local map: eviction can't lose a vector
 
     def embed_query(self, text: str) -> np.ndarray:
         return self._model.encode(self._query_prefix + text, normalize_embeddings=True,

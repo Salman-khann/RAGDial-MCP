@@ -39,3 +39,21 @@ def test_readme_carries_ownership_marker():
     assert m, "README must contain <!-- mcp-name: ... --> for MCP Registry PyPI verification"
     assert m.group(1) == SERVER["name"]
     assert SERVER["name"].startswith("io.github.Salman-khann/")
+
+
+def test_readme_links_are_absolute():
+    """The README is also the PyPI page, where relative links and images break."""
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    targets = re.findall(r"\]\(([^)\s]+)\)", readme)
+    # in-page "#anchor" links don't work on PyPI either (its renderer adds no heading ids)
+    relative = [t for t in targets if not t.startswith(("https://", "http://", "mailto:"))]
+    assert not relative, relative
+
+
+def test_sdist_ships_what_its_tests_and_dockerfile_need():
+    import tomllib
+    include = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))[
+        "tool"]["hatch"]["build"]["targets"]["sdist"]["include"]
+    for needed in ("src", "tests", "sample_data", "scripts", "server.json", "uv.lock", "README.md", "LICENSE",
+                   "Dockerfile"):
+        assert needed in include, needed

@@ -6,11 +6,38 @@ on:
   pull_request:
   workflow_dispatch:
 
+# least privilege: CI only reads the repo
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# third-party actions are pinned to commit SHAs (tag in the comment); Dependabot keeps them current
 jobs:
+  lint:
+    name: lint + type check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          enable-cache: true
+          python-version: "3.11"
+
+      - name: Install
+        run: uv sync --locked
+
+      - name: Ruff
+        run: uv run ruff check src tests scripts
+
+      - name: Mypy
+        run: uv run mypy
+
   test:
     name: test (${{ matrix.os }}, py${{ matrix.python }})
     runs-on: ${{ matrix.os }}
@@ -18,16 +45,22 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        python: ["3.11", "3.12", "3.13"]
+        python: ["3.11", "3.12", "3.13", "3.14"]
         exclude:
           - os: windows-latest
             python: "3.12"
+          - os: windows-latest
+            python: "3.14"
           - os: macos-latest
             python: "3.12"
+          - os: macos-latest
+            python: "3.14"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
         with:
           enable-cache: true
           python-version: ${{ matrix.python }}
@@ -42,12 +75,14 @@ jobs:
         run: uv run ragdial-demo
 
   package:
-    name: build wheel + run it in isolation
+    name: build wheel + sdist, run them in isolation
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
         with:
           python-version: "3.11"
 
@@ -61,46 +96,56 @@ jobs:
           uvx --isolated --from "$GITHUB_WORKSPACE/$wheel" ragdial-demo
           uvx --isolated --from "$GITHUB_WORKSPACE/$wheel" ragdial-mcp --help
 
+      - name: Run the test suite from the unpacked sdist
+        run: |
+          mkdir "$RUNNER_TEMP/sdist" && tar -xzf dist/*.tar.gz -C "$RUNNER_TEMP/sdist" --strip-components=1
+          cd "$RUNNER_TEMP/sdist"
+          uv sync --locked
+          uv run pytest -q
+
   docker:
-    name: docker build + HTTP smoke test
+    name: docker build + HTTP security smoke test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Build image
         run: docker build -t ragdial-mcp .
 
-      - name: Start server
-        run: docker run -d --name ragdial -p 8000:8000 ragdial-mcp
+      - name: Refuses to start without a token
+        run: |
+          set +e
+          out=$(timeout 60 docker run --rm ragdial-mcp 2>&1); code=$?
+          echo "$out"
+          # must exit on its own (not hit the timeout) and say why
+          test "$code" -ne 0 && test "$code" -ne 124 && echo "$out" | grep -q "Refusing to serve"
 
-      - uses: astral-sh/setup-uv@v6
+      - name: Start server
+        run: |
+          TOKEN=$(openssl rand -hex 32)
+          echo "::add-mask::$TOKEN"
+          echo "TOKEN=$TOKEN" >> "$GITHUB_ENV"
+          docker run -d --name ragdial -p 127.0.0.1:8000:8000 -e RAGDIAL_AUTH_TOKEN="$TOKEN" ragdial-mcp
+
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
         with:
           python-version: "3.11"
 
-      - name: Call tools over Streamable HTTP
+      - name: HTTP security + tool checks
         run: |
           uv sync --locked
-          uv run python - <<'EOF'
-          import asyncio
-          from mcp import Client
+          uv run python scripts/http_smoke.py http://127.0.0.1:8000 "$TOKEN"
 
-          async def main():
-              for _ in range(60):
-                  try:
-                      async with Client("http://127.0.0.1:8000/mcp") as c:
-                          names = sorted(t.name for t in (await c.list_tools()).tools)
-                          print("tools:", names)
-                          r = await c.call_tool("ingest_corpus", {"folder_path": "/app/sample_data/corpus"})
-                          assert not r.is_error, r.content
-                          print("ingested files:", r.structured_content["file_count"])
-                          return
-                  except Exception as exc:  # server still starting
-                      last = exc
-                      await asyncio.sleep(1)
-              raise SystemExit(f"server never answered: {last!r}")
-
-          asyncio.run(main())
-          EOF
+      - name: Runs as non-root and reports healthy
+        run: |
+          test "$(docker exec ragdial id -u)" != "0"
+          for i in $(seq 1 30); do
+            s=$(docker inspect -f '{{.State.Health.Status}}' ragdial); echo "health: $s"
+            [ "$s" = healthy ] && exit 0; sleep 2
+          done
+          exit 1
 
       - name: Server logs
         if: always()

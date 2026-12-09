@@ -13,7 +13,7 @@ from ragdial_mcp.ingestion.parser import parse_markdown
 from ragdial_mcp.lab import LabError
 from ragdial_mcp.retrieval.embedders import get_embedder
 from ragdial_mcp.retrieval.metrics import normalize, score_ranking
-from ragdial_mcp.retrieval.stats import mean_ci, paired_diff_ci, sign_test_p
+from ragdial_mcp.retrieval.stats import mean_ci, paired_diff_ci, paired_difference, randomization_test_p
 from ragdial_mcp.tokens import TokenIndex, get_tokenizer
 
 from .conftest import GOLDEN
@@ -161,8 +161,19 @@ def test_stats_helpers():
     assert lo == hi == 1.0
     lo, hi = paired_diff_ci([0.0] * 30, [1.0] * 30)
     assert lo == hi == 1.0
-    assert sign_test_p(5, 0) == pytest.approx(0.0625)
-    assert sign_test_p(0, 0) == 1.0
+    assert randomization_test_p([]) == 1.0
+    assert randomization_test_p([0.0, 0.0]) == 1.0
+    assert randomization_test_p([0.5]) == 1.0          # one question can never be significant
+    assert randomization_test_p([1.0, 1.0]) == 0.5     # nor can two
+    assert randomization_test_p([1.0] * 6) == pytest.approx(2 / 64)
+    assert randomization_test_p([1.0] * 40) < 0.001    # Monte Carlo path, deterministic seed
+    assert randomization_test_p([1.0] * 40) == randomization_test_p([1.0] * 40)
+
+
+def test_tiny_samples_are_never_significant():
+    # a percentile bootstrap gives a zero-width interval here; the verdict must not trust it
+    lo, hi, p, significant = paired_difference([0.0, 0.0], [1.0, 1.0])
+    assert (lo, hi) == (1.0, 1.0) and p == 0.5 and not significant
 
 
 # ------------------------------------------------------------ golden set integrity
@@ -263,7 +274,7 @@ def test_diff_refuses_different_top_k_and_reports_uncertainty(ran):
     d = lab.diff_experiment_runs(b5.run_id, b5.run_id, "fixed-128-o0|bm25|none", "markdown-128-o0|bm25|none")
     lo, hi = d.ndcg_delta_ci95
     assert lo <= d.metrics["ndcg_at_k"].delta <= hi
-    assert d.significant == (lo > 0 or hi < 0)
+    assert d.significant == (d.p_value < 0.05)
     assert "95% CI" in d.verdict
 
 

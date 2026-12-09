@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import json
 
 import pytest
@@ -84,7 +85,7 @@ def test_fixed_overlap_shares_exact_tokens():
     doc = parse_markdown(" ".join(f"word{i}" for i in range(400)), "d")
     chunks = _chunks(doc, "fixed", 50, 10)
     ti = TokenIndex(doc.text)
-    for a, b in zip(chunks, chunks[1:]):
+    for a, b in itertools.pairwise(chunks):
         assert b.start < a.end  # windows overlap
         assert ti.count(b.start, a.end) == 10
 

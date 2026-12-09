@@ -91,7 +91,8 @@ async def test_errors_are_actionable(lab):
 
         await _call(client, "ingest_corpus", {"folder_path": str(CORPUS), "corpus_id": "c"})
         res = await client.call_tool("run_chunking_ablation",
-                                     {"corpus_id": "c", "strategies": ["fixed"], "chunk_sizes": [128], "overlaps": [128]})
+                                     {"corpus_id": "c", "strategies": ["fixed"], "chunk_sizes": [128],
+                                      "overlaps": [128]})
         assert res.is_error and "overlap" in res.content[0].text
 
         res = await client.call_tool("diff_experiment_runs", {"run_a": "bench-x", "run_b": "bench-y"})

@@ -25,7 +25,8 @@ class IngestResult(BaseModel):
     file_count: int
     total_tokens: int
     tokenizer: str
-    detected: dict[str, int] = Field(description="Structure counts: headers, tables, nested_tables, code_blocks, lists, paragraphs")
+    detected: dict[str, int] = Field(
+        description="Structure counts: headers, tables, nested_tables, code_blocks, lists, paragraphs")
     documents: list[DocSummary] = Field(description="Per-document summary (first 50)")
     warnings: list[str] = Field(default_factory=list)
     next_step: str
@@ -144,8 +145,8 @@ class RunDiff(BaseModel):
     top_k: int
     metrics: dict[str, MetricDelta]
     ndcg_delta_ci95: tuple[float, float] = Field(description="Paired bootstrap 95% CI for nDCG@k (B - A)")
-    sign_test_p: float = Field(description="Two-sided sign test on fixed vs regressed questions")
-    significant: bool = Field(description="True when the nDCG@k CI excludes 0")
+    p_value: float = Field(description="Paired randomization (sign-flip permutation) test on per-question nDCG@k")
+    significant: bool = Field(description="True when p_value < 0.05")
     fixed: list[QueryFlip] = Field(description="Queries that went from miss to hit within top_k")
     regressed: list[QueryFlip] = Field(description="Queries that went from hit to miss within top_k")
     rank_improved: int

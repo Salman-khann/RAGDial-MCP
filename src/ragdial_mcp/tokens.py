@@ -43,8 +43,10 @@ class TiktokenTokenizer(Tokenizer):
         # A token that starts mid-character (CJK, emoji) shares its offset with the previous
         # token. Keep it as a zero-width span: dropping it undercounts tokens and lets chunks
         # silently exceed their size cap.
+        if not offsets:
+            return []
         ends = offsets[1:] + [len(text)]
-        return list(zip(offsets, ends))
+        return list(zip(offsets, ends, strict=True))
 
 
 @lru_cache(maxsize=1)

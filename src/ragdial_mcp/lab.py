@@ -9,16 +9,17 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import re
 import sqlite3
 import uuid
 from collections import Counter
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 
 from .chunking.boundary_audit import KINDS, AuditResult, audit_boundaries, excerpt, trim_span
-from .chunking.strategies import Chunk, ChunkConfig, chunk_corpus, measured_overlap, normalize_strategy
+from .chunking.strategies import Chunk, ChunkConfig, Strategy, chunk_corpus, measured_overlap, normalize_strategy
 from .ingestion.parser import Document, load_folder, slugify
 from .models import (
     BenchmarkResult,
@@ -36,10 +37,10 @@ from .models import (
 )
 from .retrieval.embedders import get_embedder
 from .retrieval.hybrid import RETRIEVERS, ChunkSearcher, get_reranker
-from .samples import SAMPLE_TOKEN, sample_corpus, sample_golden
 from .retrieval.metrics import groups_covered, normalize, percentile, score_ranking
-from .retrieval.stats import mean_ci, paired_diff_ci, sign_test_p
-from .storage.db import ExperimentDB
+from .retrieval.stats import mean_ci, paired_difference
+from .samples import SAMPLE_TOKEN, sample_corpus, sample_golden
+from .storage.db import CorpusChanged, ExperimentDB, RunsWouldBeDeleted
 from .tokens import TokenIndex, get_tokenizer
 
 MAX_CONFIGS = 48
@@ -70,9 +71,10 @@ class GoldenQuery:
             raise LabError(f"golden line {line}: expected a JSON object, got {type(raw).__name__}")
         self.query_id = str(raw.get("id") or raw.get("query_id") or f"q{line:03d}")
         where = f"golden line {line} ({self.query_id})"
-        self.question = raw.get("question") or raw.get("query")
-        if not isinstance(self.question, str) or not self.question.strip():
+        question = raw.get("question") or raw.get("query")
+        if not isinstance(question, str) or not question.strip():
             raise LabError(f"{where}: missing 'question'")
+        self.question: str = question
         groups = raw.get("evidence_groups")
         if groups is None:
             ev = raw.get("evidence")
@@ -89,26 +91,79 @@ class GoldenQuery:
         self.tags = raw.get("tags", [])
 
 
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+def allowed_roots_from_env() -> list[Path] | None:
+    """Folders ingest/dataset paths must live under, or None for "anywhere sensible".
+
+    ``RAGDIAL_ALLOWED_ROOTS`` (``os.pathsep``-separated) sets them explicitly. Over HTTP the default
+    is the server's working directory, so a remote client can't read the whole filesystem.
+    """
+    raw = os.environ.get("RAGDIAL_ALLOWED_ROOTS")
+    if raw:
+        return [Path(p).expanduser().resolve() for p in raw.split(os.pathsep) if p.strip()]
+    if os.environ.get("RAGDIAL_TRANSPORT") == "http":
+        return [Path.cwd().resolve()]
+    return None
+
+
 class Lab:
-    def __init__(self, home: str | Path | None = None) -> None:
+    def __init__(self, home: str | Path | None = None, allowed_roots: list[Path] | None = None) -> None:
         self.home = Path(home) if home else default_home()
         self.db = ExperimentDB(self.home / "ragdial.db")
         self._docs: dict[str, list[Document]] = {}
-        self._token_indexes: dict[str, dict[str, TokenIndex]] = {}
+        self._docs_gen: dict[str, str | None] = {}
+        # keyed by (corpus_id, generation): a run still holding an older ingest can never repopulate
+        # the cache that the current ingest uses
+        self._token_indexes: dict[tuple[str, str | None], dict[str, TokenIndex]] = {}
+        self.allowed_roots = allowed_roots if allowed_roots is not None else allowed_roots_from_env()
+        self.max_files = _env_int("RAGDIAL_MAX_FILES", 2000)
+        self.max_bytes = _env_int("RAGDIAL_MAX_BYTES", 100_000_000)
+
+    def _check_path(self, path: Path, what: str) -> Path:
+        """Refuse paths outside the allowed roots; never read a filesystem root, your home folder or any
+        folder containing it (e.g. C:\\Users), or a network share unless it is an explicit allowed root."""
+        try:
+            p = path.expanduser().resolve()
+        except (OSError, ValueError, RuntimeError) as exc:  # NUL bytes, unresolvable "~user", loops
+            raise LabError(f"Invalid {what} path.") from exc
+        allowed = self.allowed_roots is not None and any(p.is_relative_to(r) for r in self.allowed_roots)
+        if self.allowed_roots is not None and not allowed:
+            raise LabError(f"{what.capitalize()} is outside the allowed folders. "
+                           "Set RAGDIAL_ALLOWED_ROOTS to allow it.")
+        home = Path.home().resolve()
+        if p == Path(p.anchor) or home.is_relative_to(p):
+            raise LabError(f"Refusing to read {what} {p}: it is a filesystem root, your home folder, or a "
+                           "folder containing it. Point at the specific documents folder.")
+        if str(p).startswith(("\\\\", "//")) and not allowed:
+            raise LabError(f"Refusing to read {what} {p} from a network share unless it is listed in "
+                           "RAGDIAL_ALLOWED_ROOTS.")
+        return p
 
     # ================================================================ ingestion
-    def ingest_corpus(self, folder_path: str, corpus_id: str | None = None) -> IngestResult:
+    def ingest_corpus(self, folder_path: str, corpus_id: str | None = None, replace: bool = False) -> IngestResult:
         if folder_path.strip() == SAMPLE_TOKEN:
             folder = sample_corpus()
             corpus_id = corpus_id or "sample"
         else:
-            folder = Path(folder_path).expanduser().resolve()
+            folder = self._check_path(Path(folder_path), "folder")
+        raw_id = corpus_id or folder.name
+        if not re.search(r"[A-Za-z0-9]", raw_id):
+            raise LabError(f"corpus_id {raw_id!r} needs at least one letter or digit.")
+        corpus_id = slugify(raw_id)
+        existing_runs = 0 if replace else self.db.count_runs(corpus_id)
+        if existing_runs:  # fail fast; re-checked atomically on save
+            raise self._runs_would_be_deleted(corpus_id, existing_runs)
         try:
-            docs, warnings = load_folder(folder)
+            docs, warnings = load_folder(folder, self.max_files, self.max_bytes)
         except (FileNotFoundError, ValueError) as exc:
             raise LabError(str(exc)) from exc
-        corpus_id = slugify(corpus_id or folder.name)
-        detected = Counter()
+        detected: Counter[str] = Counter()
         for d in docs:
             for b in d.blocks:
                 detected[{"header": "headers", "table": "tables", "code": "code_blocks",
@@ -119,30 +174,53 @@ class Lab:
         summaries = [DocSummary(doc_id=d.doc_id, tokens=d.tokens, sections=len(d.sections),
                                 tables=sum(b.kind == "table" for b in d.blocks) + len(d.nested_tables),
                                 code_blocks=sum(b.kind == "code" for b in d.blocks)) for d in docs]
-        stats = {"file_count": len(docs), "total_tokens": sum(d.tokens for d in docs),
-                 "tokenizer": get_tokenizer().name, "detected": detected_d,
+        total_tokens = sum(d.tokens for d in docs)
+        tokenizer = get_tokenizer().name
+        generation = uuid.uuid4().hex
+        stats = {"file_count": len(docs), "total_tokens": total_tokens, "tokenizer": tokenizer,
+                 "detected": detected_d,
+                 # changes on every ingest, so a run computed from an older ingest can't be saved over a newer one
+                 "generation": generation,
                  "documents": [s.model_dump() | {"title": d.title, "path": d.path, "format": d.source_format}
-                               for s, d in zip(summaries, docs)]}
-        self.db.save_corpus(corpus_id, str(folder), stats, [d.model_dump() for d in docs])
+                               for s, d in zip(summaries, docs, strict=True)]}
+        try:
+            self.db.save_corpus(corpus_id, str(folder), stats, [d.model_dump() for d in docs], replace=replace)
+        except RunsWouldBeDeleted as exc:  # a run was saved while the folder was being parsed
+            raise self._runs_would_be_deleted(corpus_id, exc.runs) from exc
         self._docs[corpus_id] = docs
-        self._token_indexes.pop(corpus_id, None)
+        self._docs_gen[corpus_id] = generation
+        self._drop_token_indexes(corpus_id)
         return IngestResult(
-            corpus_id=corpus_id, folder=str(folder), file_count=len(docs), total_tokens=stats["total_tokens"],
-            tokenizer=stats["tokenizer"], detected=detected_d, documents=summaries[:50], warnings=warnings,
-            next_step=f"run_chunking_ablation(corpus_id='{corpus_id}', strategies=[...], chunk_sizes=[...], overlaps=[...])",
+            corpus_id=corpus_id, folder=str(folder), file_count=len(docs), total_tokens=total_tokens,
+            tokenizer=tokenizer, detected=detected_d, documents=summaries[:50], warnings=warnings,
+            next_step=(f"run_chunking_ablation(corpus_id='{corpus_id}', strategies=[...], chunk_sizes=[...], "
+                       "overlaps=[...])"),
         )
+
+    @staticmethod
+    def _runs_would_be_deleted(corpus_id: str, runs: int) -> LabError:
+        return LabError(f"Corpus '{corpus_id}' already exists with {runs} saved run(s), which re-ingesting "
+                        "would delete. Pass replace=true to do that, or choose another corpus_id.")
 
     def _corpus(self, corpus_id: str) -> tuple[list[Document], dict[str, Any]]:
         row = self.db.get_corpus(corpus_id)
         if row is None:
             known = ", ".join(c["corpus_id"] for c in self.db.list_corpora()) or "none"
             raise LabError(f"Unknown corpus_id '{corpus_id}'. Known corpora: {known}. Run ingest_corpus first.")
-        if corpus_id not in self._docs:
+        gen = row["stats"].get("generation")
+        cached = self._docs_gen.get(corpus_id)
+        if corpus_id not in self._docs or cached != gen:  # re-ingested (possibly by another process)
             self._docs[corpus_id] = [Document.model_validate(d) for d in row["docs"]]
+            self._docs_gen[corpus_id] = gen
+            self._drop_token_indexes(corpus_id)
         return self._docs[corpus_id], row
 
-    def _tis(self, corpus_id: str) -> dict[str, TokenIndex]:
-        return self._token_indexes.setdefault(corpus_id, {})
+    def _tis(self, corpus_id: str, generation: str | None) -> dict[str, TokenIndex]:
+        return self._token_indexes.setdefault((corpus_id, generation), {})
+
+    def _drop_token_indexes(self, corpus_id: str) -> None:
+        for key in [k for k in self._token_indexes if k[0] == corpus_id]:
+            self._token_indexes.pop(key, None)
 
     def _run(self, run_id: str, kind: str | None = None) -> dict[str, Any]:
         run = self.db.get_run(run_id)
@@ -155,7 +233,8 @@ class Lab:
     # ================================================================ chunking
     def run_chunking_ablation(self, corpus_id: str, strategies: list[str], chunk_sizes: list[int],
                               overlaps: list[int] | None = None, embedder: str = "auto") -> ChunkingAblationResult:
-        docs, _ = self._corpus(corpus_id)
+        docs, row = self._corpus(corpus_id)
+        generation = row["stats"].get("generation")
         overlaps = overlaps or [0]
         try:
             strategies = list(dict.fromkeys(normalize_strategy(s) for s in strategies))
@@ -171,7 +250,7 @@ class Lab:
             elif ov < 0 or ov >= size:
                 skipped.append(f"{strat}-{size}-o{ov}: overlap must be >= 0 and < size")
             else:
-                configs.append(ChunkConfig(strategy=strat, size=size, overlap=ov))
+                configs.append(ChunkConfig(strategy=cast(Strategy, strat), size=size, overlap=ov))
         if not configs:
             raise LabError("No valid configurations: " + "; ".join(skipped))
         if len(configs) > MAX_CONFIGS:
@@ -181,7 +260,7 @@ class Lab:
             emb = get_embedder(embedder) if "semantic" in strategies else None
         except ValueError as exc:
             raise LabError(str(exc)) from exc
-        tis = self._tis(corpus_id)
+        tis = self._tis(corpus_id, generation)
         block_tokens: dict[tuple[str, int, int], int] = {}
         for d in docs:
             ti = tis.get(d.doc_id) or tis.setdefault(d.doc_id, TokenIndex(d.text))
@@ -215,8 +294,8 @@ class Lab:
                   "overlaps": sorted(set(overlaps)), "embedder": emb.name if emb else None,
                   "tokenizer": get_tokenizer().name}
         try:
-            self.db.save_chunking_run(run_id, corpus_id, config, summary, chunk_sets)
-        except sqlite3.IntegrityError as exc:
+            self.db.save_chunking_run(run_id, corpus_id, config, summary, chunk_sets, expected_generation=generation)
+        except (sqlite3.IntegrityError, CorpusChanged) as exc:
             raise LabError(f"Corpus '{corpus_id}' changed while chunking (re-ingested?). Run it again.") from exc
         return ChunkingAblationResult(
             run_id=run_id, corpus_id=corpus_id, embedder=emb.name if emb else None, configs=results,
@@ -297,19 +376,38 @@ class Lab:
         candidates = [p] if p.is_absolute() else [Path.cwd() / p, *(
             base / p for base in [Path(corpus_folder), *Path(corpus_folder).parents][:3])]
         for c in candidates:
-            if c.is_file():
-                return c.resolve()
-        raise LabError(f"Dataset not found: {dataset_path} (looked in cwd and next to the corpus folder)")
+            # apply the path policy *before* touching the file system, so a disallowed path can't be
+            # used to probe whether files exist outside the allowed folders
+            try:
+                checked = self._check_path(c, "dataset")
+            except LabError:
+                continue
+            if checked.is_file():
+                return checked
+        raise LabError(f"Dataset not found: {dataset_path} (looked in cwd and next to the corpus folder, "
+                       "within the allowed folders)")
+
+    MAX_DATASET_BYTES = 20_000_000
 
     def _load_golden(self, path: Path) -> list[GoldenQuery]:
+        if path.stat().st_size > self.MAX_DATASET_BYTES:
+            raise LabError(f"{path.name} is larger than {self.MAX_DATASET_BYTES // 1_000_000} MB; "
+                           "golden sets are expected to be small JSONL files.")
         queries: list[GoldenQuery] = []
         seen: dict[str, int] = {}
-        for i, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise LabError(f"{path.name} is not UTF-8 text; golden sets must be UTF-8 JSONL.") from exc
+        for i, line in enumerate(text.splitlines(), 1):
             if line.strip() and not line.lstrip().startswith("//"):
-                try:
-                    q = GoldenQuery(json.loads(line), i)
-                except json.JSONDecodeError as exc:
-                    raise LabError(f"{path.name} line {i}: invalid JSON ({exc.msg})") from exc
+                try:  # parse only: GoldenQuery raises LabError (a ValueError) that must not be relabelled
+                    raw = json.loads(line)
+                except (ValueError, RecursionError) as exc:  # JSONDecodeError is a ValueError; so are huge ints
+                    msg = (exc.msg if isinstance(exc, json.JSONDecodeError)
+                           else "nested too deeply" if isinstance(exc, RecursionError) else "number too large")
+                    raise LabError(f"{path.name} line {i}: invalid JSON ({msg})") from exc
+                q = GoldenQuery(raw, i)
                 if q.query_id in seen:
                     raise LabError(f"{path.name} line {i}: duplicate query id '{q.query_id}' "
                                    f"(first used on line {seen[q.query_id]})")
@@ -382,7 +480,10 @@ class Lab:
                 for retriever in retrievers:
                     variant = f"{cfg_id}|{retriever}|{reranker_name}"
                     searcher.search(queries[0].question, retriever, top_k, rr, rerank_depth)  # warm-up
-                    lat, rec, mrr, ndcg = [], [], [], []
+                    lat: list[float] = []
+                    rec: list[float] = []
+                    mrr: list[float] = []
+                    ndcg: list[float] = []
                     for q in queries:
                         ranked, ms = searcher.search(q.question, retriever, top_k, rr, rerank_depth)
                         covered = [groups_covered(norm[i], q.groups) for i in ranked]
@@ -409,7 +510,7 @@ class Lab:
         variants.sort(key=lambda v: (-v.ndcg_at_k, -v.recall_at_k, v.p95_ms, v.variant_id))
         best = variants[0]
         tied = [v.variant_id for v in variants[1:]
-                if paired_diff_ci(per_variant_ndcg[v.variant_id], per_variant_ndcg[best.variant_id])[0] <= 0]
+                if not paired_difference(per_variant_ndcg[v.variant_id], per_variant_ndcg[best.variant_id])[3]]
         qtext = {q.query_id: q.question for q in queries}
         best_rows = sorted((r for r in rows if r[0] == best.variant_id), key=lambda r: (r[4], r[2], r[1]))
         worst = [QueryFailure(query_id=r[1], question=qtext[r[1]][:100], first_rank=r[5], recall_at_k=r[2])
@@ -453,6 +554,11 @@ class Lab:
         shared = sorted(set(rows_a) & set(rows_b))
         if not shared:
             raise LabError("The two runs share no query IDs (different datasets?).")
+        qa, qb = ra["summary"].get("questions", {}), rb["summary"].get("questions", {})
+        mismatched = [q for q in shared if qa.get(q) != qb.get(q)]
+        if mismatched:
+            raise LabError(f"The runs ask different questions under the same IDs ({mismatched[:5]}): they used "
+                           "different golden datasets, so their scores are not comparable.")
         k_a, k_b = ra["config"]["top_k"], rb["config"]["top_k"]
         if k_a != k_b:
             raise LabError(f"Runs use different top_k ({k_a} vs {k_b}); their Recall@k and nDCG@k are not "
@@ -467,8 +573,8 @@ class Lab:
 
         metrics: dict[str, MetricDelta] = {}
         for name, key in (("recall_at_k", "recall"), ("mrr", "rr"), ("ndcg_at_k", "ndcg")):
-            a, b = mean(rows_a, key), mean(rows_b, key)
-            metrics[name] = MetricDelta(a=round(a, 4), b=round(b, 4), delta=round(b - a, 4))
+            ma, mb = mean(rows_a, key), mean(rows_b, key)
+            metrics[name] = MetricDelta(a=round(ma, 4), b=round(mb, 4), delta=round(mb - ma, 4))
         lat_a = [rows_a[q]["latency_ms"] for q in shared]
         lat_b = [rows_b[q]["latency_ms"] for q in shared]
         pa, pb = percentile(lat_a, 95), percentile(lat_b, 95)
@@ -477,12 +583,12 @@ class Lab:
         fixed, regressed = [], []
         improved = worsened = unchanged = 0
         for q in shared:
-            a, b = rows_a[q], rows_b[q]
-            if not hit(a) and hit(b):
-                fixed.append(QueryFlip(query_id=q, rank_a=a["first_rank"], rank_b=b["first_rank"]))
-            elif hit(a) and not hit(b):
-                regressed.append(QueryFlip(query_id=q, rank_a=a["first_rank"], rank_b=b["first_rank"]))
-            ra_, rb_ = a["first_rank"] or 10_000, b["first_rank"] or 10_000
+            row_a, row_b = rows_a[q], rows_b[q]
+            if not hit(row_a) and hit(row_b):
+                fixed.append(QueryFlip(query_id=q, rank_a=row_a["first_rank"], rank_b=row_b["first_rank"]))
+            elif hit(row_a) and not hit(row_b):
+                regressed.append(QueryFlip(query_id=q, rank_a=row_a["first_rank"], rank_b=row_b["first_rank"]))
+            ra_, rb_ = row_a["first_rank"] or 10_000, row_b["first_rank"] or 10_000
             if rb_ < ra_:
                 improved += 1
             elif rb_ > ra_:
@@ -490,16 +596,15 @@ class Lab:
             else:
                 unchanged += 1
         d = metrics["ndcg_at_k"].delta
-        lo, hi = paired_diff_ci([rows_a[q]["ndcg"] for q in shared], [rows_b[q]["ndcg"] for q in shared])
-        p_sign = sign_test_p(len(fixed), len(regressed))
-        significant = lo > 0 or hi < 0
+        lo, hi, p_value, significant = paired_difference([rows_a[q]["ndcg"] for q in shared],
+                                                        [rows_b[q]["ndcg"] for q in shared])
         verdict = (f"B {'improves' if d > 0 else 'regresses' if d < 0 else 'matches'} nDCG@{k} by {d:+.3f} "
-                   f"(95% CI {lo:+.3f} to {hi:+.3f}; "
+                   f"(95% CI {lo:+.3f} to {hi:+.3f}, paired randomization test p={p_value:.3f}: "
                    f"{'a real difference' if significant else 'not distinguishable from noise'} on "
-                   f"{len(shared)} questions). {len(fixed)} fixed, {len(regressed)} regressed "
-                   f"(sign test p={p_sign:.3f}); p95 latency {metrics['p95_ms'].delta:+.2f} ms.")
+                   f"{len(shared)} questions). {len(fixed)} fixed, {len(regressed)} regressed; "
+                   f"p95 latency {metrics['p95_ms'].delta:+.2f} ms.")
         return RunDiff(run_a=run_a, variant_a=va, run_b=run_b, variant_b=vb, top_k=k, metrics=metrics,
-                       ndcg_delta_ci95=(round(lo, 4), round(hi, 4)), sign_test_p=round(p_sign, 4),
+                       ndcg_delta_ci95=(round(lo, 4), round(hi, 4)), p_value=round(p_value, 4),
                        significant=significant, fixed=fixed, regressed=regressed, rank_improved=improved,
                        rank_worsened=worsened, unchanged=unchanged, verdict=verdict)
 

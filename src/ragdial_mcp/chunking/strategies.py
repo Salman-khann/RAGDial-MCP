@@ -29,6 +29,7 @@ source text it covers), while ``text`` is what gets embedded and indexed
 from __future__ import annotations
 
 import bisect
+import itertools
 import re
 from dataclasses import dataclass, field
 from typing import Literal
@@ -164,9 +165,21 @@ def _units_from_spans(doc: Document, ti: TokenIndex, spans: list[tuple[int, int]
     return units
 
 
-def _sections_for(doc: Document, start: int, end: int) -> list[str]:
-    ids = [s.section_id for s in doc.sections if s.start < end and s.end > start]
-    return ids or ([doc.sections[0].section_id] if doc.sections else [])
+class _SectionIndex:
+    """Sections overlapping a span in O(log n); sections are sorted and contiguous."""
+
+    def __init__(self, doc: Document) -> None:
+        self.sections = doc.sections
+        self.ends = [s.end for s in doc.sections]
+
+    def ids(self, start: int, end: int) -> list[str]:
+        out: list[str] = []
+        i = bisect.bisect_right(self.ends, start)
+        while i < len(self.sections) and self.sections[i].start < end:  # index walk: no list copies
+            if self.sections[i].end > start:
+                out.append(self.sections[i].section_id)
+            i += 1
+        return out or ([self.sections[0].section_id] if self.sections else [])
 
 
 def _pack(doc: Document, ti: TokenIndex, units: list[_Unit], size: int, overlap: int,
@@ -204,6 +217,7 @@ def _pack(doc: Document, ti: TokenIndex, units: list[_Unit], size: int, overlap:
         groups.append(cur)
 
     chunks: list[Chunk] = []
+    sections_index = _SectionIndex(doc)
     for g in groups:
         start, end = g[0].start, g[-1].end
         body = doc.text[start:end]
@@ -212,7 +226,7 @@ def _pack(doc: Document, ti: TokenIndex, units: list[_Unit], size: int, overlap:
         crumb = g[0].breadcrumb
         text = f"{crumb}\n\n{body}" if crumb else body
         n = tok.count(text)
-        sections = list(dict.fromkeys(s for u in g for s in u.section_ids)) or _sections_for(doc, start, end)
+        sections = list(dict.fromkeys(s for u in g for s in u.section_ids)) or sections_index.ids(start, end)
         chunks.append(Chunk(chunk_id=f"{doc.doc_id}::{len(chunks):04d}", doc_id=doc.doc_id, start=start,
                             end=end, tokens=n, text=text, section_ids=sections))
     return chunks
@@ -222,13 +236,14 @@ def _pack(doc: Document, ti: TokenIndex, units: list[_Unit], size: int, overlap:
 
 def chunk_fixed(doc: Document, ti: TokenIndex, size: int, overlap: int) -> list[Chunk]:
     step = max(1, size - overlap)
-    chunks = []
+    chunks: list[Chunk] = []
+    sections_index = _SectionIndex(doc)
     for s, e in _token_windows(ti, 0, len(doc.text), size, step):
         if not doc.text[s:e].strip():
             continue  # whitespace-only window (tiktoken tokenizes whitespace): nothing to retrieve
         chunks.append(Chunk(chunk_id=f"{doc.doc_id}::{len(chunks):04d}", doc_id=doc.doc_id, start=s,
                             end=e, tokens=ti.count(s, e), text=doc.text[s:e],
-                            section_ids=_sections_for(doc, s, e)))
+                            section_ids=sections_index.ids(s, e)))
     return chunks
 
 
@@ -251,7 +266,12 @@ def _table_units(doc: Document, ti: TokenIndex, start: int, end: int, budget: in
     if not rows or header_tokens >= budget // 2:
         # one giant line, or a header too big to repeat: split it like text rather than drop it
         return _units_from_spans(doc, ti, _split_region(text, ti, start, end, budget))
-    row_budget = budget - header_tokens
+    # budget for rows must fit both the replicated (stripped) header and the raw header in the first
+    # piece's own span, which can be longer (trailing spaces, tabs, indentation)
+    raw_header_tokens = ti.count(start, rows[0][0])
+    if raw_header_tokens >= budget // 2:  # heavily padded header: too big to keep with rows, split as text
+        return _units_from_spans(doc, ti, _split_region(text, ti, start, end, budget))
+    row_budget = max(1, budget - max(header_tokens, raw_header_tokens) - 1)
     pieces: list[tuple[int, int]] = []        # each piece is a span of whole rows (or part of one huge row)
     group: list[tuple[int, int]] = []
     for r in rows:
@@ -272,7 +292,7 @@ def _table_units(doc: Document, ti: TokenIndex, start: int, end: int, budget: in
         s, e = _trim(text, s, e)
         if e <= s:
             continue
-        if pi == 0 and ti.count(start, e) <= budget:  # first piece keeps the real header in its own span
+        if pi == 0:  # the first piece keeps the real header in its own span, so no source text is orphaned
             out.append(_Unit(start, e, ti.count(start, e), solo=True))
         else:
             out.append(_Unit(s, e, ti.count(s, e) + header_tokens, prefix=header, solo=True))
@@ -406,7 +426,7 @@ def chunk_corpus(docs: list[Document], config: ChunkConfig, embedder: Embedder |
 def measured_overlap(chunks: list[Chunk], token_indexes: dict[str, TokenIndex]) -> float:
     """Mean tokens of source text shared by consecutive chunks of the same document."""
     shared: list[int] = []
-    for a, b in zip(chunks, chunks[1:]):
+    for a, b in itertools.pairwise(chunks):
         if a.doc_id == b.doc_id:
             shared.append(token_indexes[a.doc_id].count(b.start, a.end) if b.start < a.end else 0)
     return round(sum(shared) / len(shared), 1) if shared else 0.0

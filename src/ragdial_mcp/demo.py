@@ -29,7 +29,6 @@ from rich.table import Table
 from rich.text import Text
 
 from .lab import Lab
-from .samples import sample_corpus, sample_golden
 
 BASE = "#d95926"      # naive fixed-size chunking
 TUNED = "#199e70"     # tuned fixed-size chunking (bigger chunks + overlap)
@@ -92,11 +91,14 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--dataset", default=None, help="Golden JSONL (default: bundled sample pack)")
     p.add_argument("--embedder", default="hash")
     p.add_argument("--reranker", default="none")
-    p.add_argument("--top-k", type=int, default=5)
+    p.add_argument("--top-k", type=int, default=5, help="1..100")
     p.add_argument("--home", default=None, help="Persist runs here (default: a temp dir)")
     args = p.parse_args(argv)
-    args.corpus = args.corpus or str(sample_corpus())
-    args.dataset = args.dataset or str(sample_golden())
+    if not 1 <= args.top_k <= 100:
+        p.error("--top-k must be between 1 and 100")
+    # "@sample" is always allowed by the path policy, unlike the bundled folder's absolute path
+    args.corpus = args.corpus or "@sample"
+    args.dataset = args.dataset or "@sample"
     k = args.top_k
 
     # FORCE_COLOR means "emit ANSI even when piped"; rich's legacy Windows mode would bypass the pipe
@@ -122,7 +124,7 @@ def main(argv: list[str] | None = None) -> None:
         border_style=MUTED, box=box.ROUNDED, padding=(0, 2)))
 
     # 1 ── ingest
-    ing = lab.ingest_corpus(args.corpus, "demo")
+    ing = lab.ingest_corpus(args.corpus, "demo", replace=True)  # re-running with the same --home is fine
     det = ing.detected
     step(console, 1, "Read the documents", "Parse Markdown/text into sections, tables, code and lists.")
     console.print(Padding(Text.assemble(
@@ -199,7 +201,7 @@ def main(argv: list[str] | None = None) -> None:
                            style=MUTED))
 
     # 5 ── verdict: markdown vs each baseline, with uncertainty
-    questions = lab.db.get_run(bm.run_id)["summary"]["questions"]
+    questions = (lab.db.get_run(bm.run_id) or {}).get("summary", {}).get("questions", {})
     step(console, 5, "Verdict", "Best markdown setup vs each baseline, compared question by question.")
     lines: list[Text] = []
     real = {}
@@ -216,19 +218,32 @@ def main(argv: list[str] | None = None) -> None:
     lines.append(Text(""))
     lines.append(Text.assemble((f"vs naive: {len(d.fixed)} questions now answered, "
                                 f"{len(d.regressed)} broken", f"bold {INK}"),
-                               (f"  (sign test p={d.sign_test_p:.2f})", MUTED)))
+                               (f"  (p={d.p_value:.3f})", MUTED)))
     for f in d.fixed:
         q = questions.get(f.query_id, "")
         q = q if len(q) <= 70 else q[:69] + "…"
         lines.append(Text.assemble(("  ✓ ", GOOD), (f"{f.query_id}  ", MUTED), (q, SUB)))
     for r in d.regressed:
         lines.append(Text.assemble(("  ✗ ", BAD), (f"{r.query_id}  ", MUTED), (questions.get(r.query_id, ""), SUB)))
-    naive_win = real["vs naive"].significant and real["vs naive"].metrics["ndcg_at_k"].delta > 0
-    tuned_win = real["vs tuned"].significant and real["vs tuned"].metrics["ndcg_at_k"].delta > 0
-    if naive_win and tuned_win:
+
+    def outcome(label: str) -> int:
+        """+1 markdown significantly better, -1 significantly worse, 0 within noise."""
+        d = real[label]
+        return 0 if not d.significant else (1 if d.metrics["ndcg_at_k"].delta > 0 else -1)
+
+    vs_naive, vs_tuned = outcome("vs naive"), outcome("vs tuned")
+    if vs_naive == 1 and vs_tuned == 1:
         title, color = "markdown-256 beats both baselines", CAND
-    elif naive_win:
+    elif vs_naive == 1 and vs_tuned == 0:
         title, color = "beats naive chunking; tied with a tuned baseline", CAND
+    elif vs_naive == 1 and vs_tuned == -1:
+        title, color = "beats naive chunking, but the tuned baseline is better", TUNED
+    elif vs_naive == -1:
+        title, color = "markdown-256 loses to naive chunking here", BASE
+    elif vs_tuned == 1:
+        title, color = "beats the tuned baseline; tied with naive chunking", CAND
+    elif vs_tuned == -1:
+        title, color = "the tuned baseline is better; tied with naive chunking", TUNED
     else:
         title, color = "no clear winner on this data", MUTED
     console.print(Padding(Panel(Group(*lines), border_style=color, box=box.ROUNDED, padding=(0, 2),

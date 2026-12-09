@@ -4,8 +4,8 @@ import math
 
 import pytest
 
-from ragdial_mcp.retrieval.hybrid import ChunkSearcher, rrf
 from ragdial_mcp.retrieval.embedders import HashEmbedder
+from ragdial_mcp.retrieval.hybrid import ChunkSearcher, rrf
 from ragdial_mcp.retrieval.metrics import groups_covered, normalize, percentile, score_ranking
 
 

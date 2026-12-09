@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from typing import Annotated
 
 from mcp.server.mcpserver import MCPServer
@@ -34,7 +35,8 @@ INSTRUCTIONS = """\
 RAGDial MCP, a RAG retrieval ablation & chunking lab. Tune retrieval with controlled experiments, not guesses.
 
 Typical loop:
-1. ingest_corpus(folder_path) to parse docs and count tables, code fences and headers ("@sample" = bundled benchmark pack)
+1. ingest_corpus(folder_path) to parse docs and count tables, code fences and headers
+   ("@sample" = bundled benchmark pack)
 2. run_chunking_ablation(corpus_id, strategies, chunk_sizes, overlaps) for chunk stats and boundary-damage scores
 3. inspect_boundary_splits(run_id) to see exactly which tables/code/lists were severed
 4. benchmark_retrieval(run_id, dataset_path, retrievers, reranker, top_k) for Recall@k, MRR, nDCG@k, p95 latency
@@ -59,8 +61,8 @@ def build_server(lab: Lab | None = None) -> MCPServer:
             return getattr(get_lab(), method)(*args)
         except LabError as exc:
             raise ToolError(str(exc)) from exc
-        except (ValueError, TypeError, KeyError, OSError, ArithmeticError) as exc:
-            raise ToolError(f"{type(exc).__name__}: {exc}") from exc
+        except Exception as exc:  # unexpected: still give the agent something it can act on
+            raise ToolError(f"Unexpected {type(exc).__name__}: {str(exc)[:300]}") from exc
 
     def resource_call(method: str, *args) -> str:
         try:
@@ -70,26 +72,37 @@ def build_server(lab: Lab | None = None) -> MCPServer:
             raise ResourceNotFoundError(str(exc)) from exc
 
     mcp = MCPServer(name="ragdial", title="RAGDial MCP", version=__version__, instructions=INSTRUCTIONS)
-    readonly = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
-    writes = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
-    replaces = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
+    readonly = ToolAnnotations(read_only_hint=True, open_world_hint=False)
+    writes = ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False)
+    replaces = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=True,
+                               open_world_hint=False)
 
     # ------------------------------------------------------------------ tools
     @mcp.tool(annotations=replaces)
     def ingest_corpus(
-        folder_path: Annotated[str, Field(description="Folder of .md/.txt/.pdf files (searched recursively), or '@sample' for the bundled 13-doc benchmark pack")],
-        corpus_id: Annotated[str | None, Field(description="ID to store the corpus under; defaults to the folder name. Re-ingesting an ID replaces it and its runs.")] = None,
+        folder_path: Annotated[str, Field(
+            description="Folder of .md/.txt/.pdf files (searched recursively), or '@sample' for the bundled "
+                        "13-doc benchmark pack")],
+        corpus_id: Annotated[str | None, Field(
+            description="ID to store the corpus under; defaults to the folder name")] = None,
+        replace: Annotated[bool, Field(
+            description="Required to re-ingest an existing corpus_id that has saved runs; those runs are "
+                        "deleted")] = False,
     ) -> IngestResult:
-        """Parse a document folder: file count, total tokens, detected tables/headers/code, document IDs."""
-        return tool_call("ingest_corpus", folder_path, corpus_id)
+        """Parse a document folder: file count, total tokens, detected tables/headers/code, document IDs.
+        Folders must be inside RAGDIAL_ALLOWED_ROOTS when that is set (and over HTTP)."""
+        return tool_call("ingest_corpus", folder_path, corpus_id, replace)
 
     @mcp.tool(annotations=writes)
     def run_chunking_ablation(
         corpus_id: str,
-        strategies: Annotated[list[str], Field(description="Any of: fixed, recursive, markdown (header-aware), semantic")],
+        strategies: Annotated[list[str], Field(
+            description="Any of: fixed, recursive, markdown (header-aware), semantic")],
         chunk_sizes: Annotated[list[int], Field(description="Target chunk sizes in tokens, e.g. [128, 256, 512]")],
         overlaps: Annotated[list[int], Field(description="Overlaps in tokens, e.g. [0, 32]")] = [0],  # noqa: B006
-        embedder: Annotated[str, Field(description="Embedder for the semantic chunker: auto, hash, bge-small, or a sentence-transformers id")] = "auto",
+        embedder: Annotated[str, Field(
+            description="Embedder for the semantic chunker: auto, hash, bge-small, or a sentence-transformers"
+                        " id")] = "auto",
     ) -> ChunkingAblationResult:
         """Chunk the corpus under every strategy x size x overlap combination. Returns chunk counts,
         token-length p50/p95 and a boundary-damage score per config (no chunk text)."""
@@ -99,7 +112,8 @@ def build_server(lab: Lab | None = None) -> MCPServer:
     def inspect_boundary_splits(
         run_id: Annotated[str, Field(description="A chunking run, or a benchmark run (inspects its best config)")],
         limit: Annotated[int, Field(ge=1, le=25)] = 5,
-        config_id: Annotated[str | None, Field(description="Config to inspect, e.g. 'fixed-256-o0'. Defaults to the most damaged config.")] = None,
+        config_id: Annotated[str | None, Field(
+            description="Config to inspect, e.g. 'fixed-256-o0'. Defaults to the most damaged config.")] = None,
         kinds: Annotated[list[str] | None, Field(description="Filter: table, code, list, paragraph")] = None,
     ) -> BoundaryInspection:
         """Short excerpts on both sides of the cut wherever a table, code block, list or paragraph
@@ -109,11 +123,15 @@ def build_server(lab: Lab | None = None) -> MCPServer:
     @mcp.tool(annotations=writes)
     def benchmark_retrieval(
         run_id: Annotated[str, Field(description="Chunking run to evaluate")],
-        dataset_path: Annotated[str, Field(description="Golden Q&A JSONL (absolute, relative to cwd, or next to the corpus), or '@sample' for the bundled 30 questions")],
-        retrievers: Annotated[list[str], Field(description="Any of: bm25, dense, hybrid (BM25 + dense fused with RRF)")] = ["bm25", "dense", "hybrid"],  # noqa: B006
+        dataset_path: Annotated[str, Field(
+            description="Golden Q&A JSONL (absolute, relative to cwd, or next to the corpus), or '@sample' "
+                        "for the bundled 30 questions")],
+        retrievers: Annotated[list[str], Field(
+            description="Any of: bm25, dense, hybrid (BM25 + dense fused with RRF)")] = ["bm25", "dense", "hybrid"],  # noqa: B006
         reranker: Annotated[str, Field(description="'none' or a cross-encoder such as 'bge-reranker-base'")] = "none",
         top_k: Annotated[int, Field(ge=1, le=100)] = 5,
-        configs: Annotated[list[str] | None, Field(description="Subset of chunk config IDs to evaluate; default all")] = None,
+        configs: Annotated[list[str] | None, Field(
+            description="Subset of chunk config IDs to evaluate; default all")] = None,
         embedder: Annotated[str, Field(description="auto, hash, bge-small, or a sentence-transformers id")] = "auto",
         vector_store: Annotated[str, Field(description="auto, chroma or numpy")] = "auto",
     ) -> BenchmarkResult:
@@ -125,7 +143,8 @@ def build_server(lab: Lab | None = None) -> MCPServer:
     @mcp.tool(annotations=readonly)
     def diff_experiment_runs(
         run_a: Annotated[str, Field(description="Baseline benchmark run")],
-        run_b: Annotated[str, Field(description="Candidate benchmark run (may equal run_a to compare its worst vs best variant)")],
+        run_b: Annotated[str, Field(
+            description="Candidate benchmark run (may equal run_a to compare its worst vs best variant)")],
         variant_a: Annotated[str | None, Field(description="Variant ID in run_a; defaults to its best")] = None,
         variant_b: Annotated[str | None, Field(description="Variant ID in run_b; defaults to its best")] = None,
     ) -> RunDiff:
@@ -203,12 +222,18 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--home", default=None, help="Data directory (default: $RAGDIAL_HOME or ~/.ragdial)")
+    parser.add_argument("--allow-unauthenticated", action="store_true",
+                        help="Serve HTTP on a non-localhost address without RAGDIAL_AUTH_TOKEN "
+                             "(only behind a proxy that authenticates)")
     args = parser.parse_args(argv)
+    if args.transport == "streamable-http":
+        os.environ["RAGDIAL_TRANSPORT"] = "http"  # forced, so an inherited value cannot loosen the HTTP path defaults
     server = build_server(Lab(args.home) if args.home else None)
     if args.transport == "stdio":
         server.run("stdio")
     else:
-        server.run("streamable-http", host=args.host, port=args.port)
+        from .http_transport import serve_http
+        serve_http(server, args.host, args.port, args.allow_unauthenticated)
 
 
 if __name__ == "__main__":

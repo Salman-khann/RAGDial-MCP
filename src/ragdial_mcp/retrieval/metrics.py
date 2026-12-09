@@ -17,6 +17,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Sequence
+from typing import TypedDict
 
 import numpy as np
 
@@ -32,7 +33,14 @@ def groups_covered(chunk_text_norm: str, groups: Sequence[Sequence[str]]) -> set
     return {gi for gi, g in enumerate(groups) if all(s in chunk_text_norm for s in g)}
 
 
-def score_ranking(ranked: Sequence[set[int]], n_groups: int, k: int) -> dict[str, float | int | None]:
+class RankingScores(TypedDict):
+    recall: float
+    rr: float
+    ndcg: float
+    first_rank: int | None
+
+
+def score_ranking(ranked: Sequence[set[int]], n_groups: int, k: int) -> RankingScores:
     """Compute recall@k, reciprocal rank, nDCG@k and first relevant rank.
 
     ``ranked[i]`` is the set of evidence groups covered by the chunk at rank i+1.

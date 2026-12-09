@@ -14,6 +14,7 @@ exactly which structure a chunk boundary cut through.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from pathlib import Path
 from typing import Literal
 
@@ -85,13 +86,13 @@ def _read_text(path: Path) -> tuple[str, str]:
     suffix = path.suffix.lower()
     if suffix == ".pdf":
         try:
-            import pymupdf4llm  # type: ignore[import-not-found]
+            import pymupdf4llm
         except ImportError as exc:  # pragma: no cover - optional dependency
             raise RuntimeError(
                 f"{path.name}: PDF support needs the 'pdf' extra (uv sync --extra pdf)"
             ) from exc
         return pymupdf4llm.to_markdown(str(path)), "pdf"
-    return path.read_text(encoding="utf-8", errors="replace"), suffix.lstrip(".") or "txt"
+    return path.read_text(encoding="utf-8-sig", errors="replace"), suffix.lstrip(".") or "txt"
 
 
 def _is_table(line: str) -> bool:
@@ -122,7 +123,8 @@ def _fence_closes(line: str, fence: str) -> bool:
 
 
 def parse_markdown(text: str, doc_id: str, path: str = "", source_format: str = "md") -> Document:
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    # a UTF-8 byte-order mark would otherwise hide the first heading
+    text = text.removeprefix("﻿").replace("\r\n", "\n").replace("\r", "\n")
     # split on "\n" only: splitlines() also breaks on form feeds and U+2028, common in PDF text
     parts = text.split("\n")
     lines = [ln + "\n" for ln in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
@@ -266,22 +268,56 @@ def parse_markdown(text: str, doc_id: str, path: str = "", source_format: str = 
                     nested_tables=nested)
 
 
-def load_folder(folder: str | Path) -> tuple[list[Document], list[str]]:
-    """Parse every supported file under ``folder``. Returns (documents, warnings)."""
+class CorpusTooLarge(ValueError):
+    """The folder holds more files or bytes than the configured limits allow."""
+
+
+def load_folder(folder: str | Path, max_files: int | None = None,
+                max_bytes: int | None = None) -> tuple[list[Document], list[str]]:
+    """Parse every supported file under ``folder``. Returns (documents, warnings).
+
+    Files that resolve outside ``folder`` (symlinks) are skipped. ``max_files`` and
+    ``max_bytes`` are checked before anything is read, so pointing at a huge tree fails fast.
+    """
     root = Path(folder).expanduser().resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"Not a directory: {root}")
     docs: list[Document] = []
     warnings: list[str] = []
-    for path in sorted(p for p in root.rglob("*") if p.is_file()):
-        if path.suffix.lower() not in SUPPORTED_SUFFIXES:
+    paths: list[Path] = []
+    total = 0
+    for p in root.rglob("*"):
+        if not p.is_file() or p.suffix.lower() not in SUPPORTED_SUFFIXES:
             continue
+        if not p.resolve().is_relative_to(root):
+            warnings.append(f"{p.relative_to(root)}: skipped, links outside the corpus folder")
+            continue
+        paths.append(p)
+        total += p.stat().st_size
+        if max_files is not None and len(paths) > max_files:
+            raise CorpusTooLarge(f"{root} has more than {max_files} supported files (limit RAGDIAL_MAX_FILES). "
+                                 "Point at a smaller folder or raise the limit.")
+        if max_bytes is not None and total > max_bytes:
+            raise CorpusTooLarge(f"{root} holds more than {max_bytes:,} bytes of documents "
+                                 "(limit RAGDIAL_MAX_BYTES). Point at a smaller folder or raise the limit.")
+    # doc ids drop the extension; when two files would collide (a.md and a.txt), keep it for both
+    base_ids = {p: _doc_id_for(p, root) for p in paths}
+    clashing = {i for i, n in Counter(base_ids.values()).items() if n > 1}
+    used: set[str] = set()
+    for path in sorted(paths):
+        doc_id = base_ids[path]
+        if doc_id in clashing:
+            doc_id = f"{doc_id}_{slugify(path.suffix.lstrip('.'))}"
+        n, unique = 2, doc_id
+        while unique in used:  # still clashing (e.g. after slugifying): number them
+            unique, n = f"{doc_id}-{n}", n + 1
+        used.add(unique)
         try:
             text, fmt = _read_text(path)
         except Exception as exc:  # keep ingesting the rest of the corpus
             warnings.append(str(exc))
             continue
-        docs.append(parse_markdown(text, _doc_id_for(path, root), path.relative_to(root).as_posix(), fmt))
+        docs.append(parse_markdown(text, unique, path.relative_to(root).as_posix(), fmt))
     if not docs:
         raise ValueError(f"No supported documents ({', '.join(sorted(SUPPORTED_SUFFIXES))}) in {root}")
     return docs, warnings
