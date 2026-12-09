@@ -6,7 +6,6 @@ import asyncio
 import json
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 import pytest
@@ -16,7 +15,7 @@ from ragdial_mcp.chunking.strategies import ChunkConfig, chunk_document
 from ragdial_mcp.http_transport import BearerAuth, security_settings
 from ragdial_mcp.ingestion.parser import load_folder, parse_markdown
 from ragdial_mcp.lab import Lab, LabError
-from ragdial_mcp.retrieval.embedders import HashEmbedder, get_embedder
+from ragdial_mcp.retrieval.embedders import HashEmbedder
 from ragdial_mcp.storage.db import CorpusChanged
 
 
@@ -189,22 +188,41 @@ def test_bom_does_not_hide_the_first_heading():
     assert doc.title == "Title" and doc.blocks[0].kind == "header"
 
 
-def test_many_sections_chunk_in_near_linear_time():
-    from ragdial_mcp.tokens import TokenIndex
+def test_section_lookup_is_logarithmic_and_correct():
+    """Deterministic replacement for a wall-clock test (timings on shared CI runners are too noisy).
 
-    def timed(n: int, strategy: str) -> float:
-        doc = parse_markdown("".join(f"## S{i}\n\nword{i} text here.\n\n" for i in range(n)), "d")
-        ti = TokenIndex(doc.text)  # tokenizing is linear; time only the chunking itself
-        best = float("inf")
-        for _ in range(2):
-            t0 = time.perf_counter()
-            chunk_document(doc, ChunkConfig(strategy=strategy, size=16, overlap=4), get_embedder("hash"), ti)
-            best = min(best, time.perf_counter() - t0)
-        return best
+    The old lookup scanned every section for every chunk (quadratic); the index must touch only the
+    sections a span overlaps, however many sections the document has.
+    """
+    import random
 
-    for strategy in ("fixed", "recursive"):
-        small, large = timed(2000, strategy), timed(8000, strategy)
-        assert large / small < 8, (strategy, small, large)  # 4x input: linear ~4x, quadratic ~16x
+    from ragdial_mcp.chunking.strategies import _SectionIndex
+
+    class CountingList(list):
+        """Counts every element touched: indexing, slicing (copies) and iteration."""
+
+        reads = 0
+
+        def __getitem__(self, i):
+            out = super().__getitem__(i)
+            CountingList.reads += len(out) if isinstance(i, slice) else 1
+            return out
+
+        def __iter__(self):
+            for item in super().__iter__():
+                CountingList.reads += 1
+                yield item
+
+    doc = parse_markdown("".join(f"## S{i}\n\nword{i} text here.\n\n" for i in range(8000)), "d")
+    index = _SectionIndex(doc)
+    index.sections = CountingList(index.sections)
+    rng = random.Random(0)
+    spans = [(s, s + rng.randint(1, 80)) for s in (rng.randrange(len(doc.text)) for _ in range(2000))]
+    for start, end in spans:
+        expected = [s.section_id for s in doc.sections if s.start < end and s.end > start]
+        assert index.ids(start, end) == (expected or [doc.sections[0].section_id])
+    # each span overlaps at most ~3 sections here; a linear scan would read 8000 per span
+    assert CountingList.reads < 10 * len(spans)
 
 
 def test_cached_embeddings_cannot_be_mutated():

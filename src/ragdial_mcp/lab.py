@@ -128,9 +128,11 @@ class Lab:
     def _check_path(self, path: Path, what: str) -> Path:
         """Refuse paths outside the allowed roots; never read a filesystem root, your home folder or any
         folder containing it (e.g. C:\\Users), or a network share unless it is an explicit allowed root."""
+        if "\x00" in str(path):  # explicit: Python 3.14's resolve() no longer raises on NUL bytes
+            raise LabError(f"Invalid {what} path.")
         try:
             p = path.expanduser().resolve()
-        except (OSError, ValueError, RuntimeError) as exc:  # NUL bytes, unresolvable "~user", loops
+        except (OSError, ValueError, RuntimeError) as exc:  # unresolvable "~user", symlink loops
             raise LabError(f"Invalid {what} path.") from exc
         allowed = self.allowed_roots is not None and any(p.is_relative_to(r) for r in self.allowed_roots)
         if self.allowed_roots is not None and not allowed:
