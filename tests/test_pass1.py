@@ -91,7 +91,9 @@ def test_deeply_nested_golden_json_gives_lab_error(lab, tmp_path):
     run = lab.run_chunking_ablation("sample", ["fixed"], [128], [0], "hash")
     g = tmp_path / "deep.jsonl"
     g.write_text("[" * 100_000 + "]" * 100_000 + "\n", encoding="utf-8")
-    with pytest.raises(LabError, match="invalid JSON"):
+    # Python < 3.14 (and 3.14 on some platforms) hits the recursion limit while parsing ("invalid JSON");
+    # 3.14 on Linux parses it and it is rejected as a non-object. Either way: a clean LabError, no crash.
+    with pytest.raises(LabError, match="invalid JSON|expected a JSON object"):
         lab.benchmark_retrieval(run.run_id, str(g), ["bm25"])
 
 
