@@ -12,7 +12,7 @@
 # bundled "@sample") can be ingested; change RAGDIAL_ALLOWED_ROOTS to widen that.
 
 # base images pinned by digest for reproducible builds (bump deliberately)
-FROM ghcr.io/astral-sh/uv:0.13@sha256:a3ea1357342c1a4bf9a0c53a3deb1b55379aefa037338d8113d5771efa01774f AS uv
+FROM ghcr.io/astral-sh/uv:0.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af AS uv
 FROM python:3.11-slim@sha256:61e01f72680f86a5279ad510818ab7b2ee9f049822589d4e34e33e044360356c
 
 ARG EXTRAS=""
