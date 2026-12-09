@@ -57,7 +57,7 @@ ragdial-mcp = "ragdial_mcp.server:main"
 ragdial-demo = "ragdial_mcp.demo:main"
 
 [dependency-groups]
-dev = ["pytest>=8", "anyio>=4", "ruff==0.17.4", "mypy==2.4.1"]
+dev = ["pytest>=8", "anyio>=4", "ruff==0.17.6", "mypy==2.4.1"]
 
 [build-system]
 requires = ["hatchling>=1.27"]
